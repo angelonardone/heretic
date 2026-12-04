@@ -172,6 +172,12 @@ class ARA(Modifier[Parameters]):
         return "Arbitrary-Rank Ablation (ARA)"
 
     def init(self, ctx: Context) -> None:
+        if self.heretic_settings.abliterate_fused_experts:
+            raise ValueError(
+                "abliterate_fused_experts is only supported by the Abliteration "
+                "modifier: ARA optimizes LoRA adapters, which cannot wrap fused experts."
+            )
+
         model = ctx.get_model()
 
         print()
