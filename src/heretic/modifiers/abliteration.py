@@ -12,6 +12,8 @@ import torch.linalg as LA
 import torch.nn.functional as F
 from optuna import Trial
 from peft.tuners.lora.layer import Linear
+
+from ..fused import ablate_fused_experts, is_fused_experts
 from pydantic import (
     BaseModel,
     Field,
@@ -359,6 +361,19 @@ class Abliteration(Modifier[Parameters]):
                     layer_residual_direction = residual_direction
 
                 for module in modules:
+                    if is_fused_experts(module):
+                        # Fused MoE experts (see fused.py): modified in place,
+                        # after saving the original weights for reset_model().
+                        model.fused_backup.ensure_saved(module)
+                        model.fused_backup.mark_dirty(module)
+                        ablate_fused_experts(
+                            module,
+                            layer_residual_direction,
+                            weight,
+                            str(self.settings.row_normalization.value),
+                        )
+                        continue
+
                     # FIXME: This cast is potentially invalid, because the program logic
                     #        does not guarantee that the module is of type Linear, and in fact
                     #        the retrieved modules might not conform to the interface assumed

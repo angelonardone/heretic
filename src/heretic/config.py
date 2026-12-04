@@ -274,6 +274,32 @@ class Settings(BaseSettings):
         description='Maximum memory to allocate per device (e.g., { "0" = "20GB", "cpu" = "64GB" }).',
     )
 
+    cpu_modules: list[str] = Field(
+        default=[],
+        description=(
+            "Names of modules that must stay resident in CPU memory and run there "
+            "(not offloaded), while the rest of the model goes to device_map. "
+            "Meant for huge lookup tables such as the Qwen4 n-gram embedding "
+            '(e.g. "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"). '
+            "The module's forward must move its inputs/outputs itself."
+        ),
+    )
+
+    abliterate_fused_experts: bool = Field(
+        default=False,
+        description=(
+            "Also modify MoE experts stored as one fused 3D parameter "
+            "(e.g. Qwen4-MoE mlp.experts.down_proj), as part of the mlp.down_proj "
+            "component. They are modified in place (PEFT cannot wrap them) and "
+            "restored from a disk backup between trials."
+        ),
+    )
+
+    fused_experts_backup_dir: str = Field(
+        default="fused_experts_backup",
+        description="Directory for the disk backup of the original fused expert weights.",
+    )
+
     offload_outputs_to_cpu: bool = Field(
         default=True,
         description=(

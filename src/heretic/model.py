@@ -29,6 +29,7 @@ from transformers.generation import (
 )
 
 from .config import QuantizationMethod, Settings
+from .fused import FusedExpertsBackup, is_fused_experts, pin_modules_to_cpu
 from .system import empty_cache
 from .utils import Prompt, batchify, format_exception, print
 
@@ -144,6 +145,7 @@ class Model:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.needs_reload = False
+        self.fused_backup = FusedExpertsBackup(settings.fused_experts_backup_dir)
 
         self.revision_kwargs = {}
         if settings.model_commit is not None:
@@ -165,10 +167,19 @@ class Model:
         # Multimodal models have a processor we'll want to save.
         self.processor = None
         if get_model_class(settings.model) == AutoModelForImageTextToText:
-            self.processor = AutoProcessor.from_pretrained(
-                settings.model,
-                **self.revision_kwargs,
-            )
+            # The processor is only needed to save it alongside the modified model.
+            # Brand-new models may ship a processor class that Transformers doesn't
+            # have yet (e.g. Qwen4VLProcessor); that must not block processing.
+            try:
+                self.processor = AutoProcessor.from_pretrained(
+                    settings.model,
+                    **self.revision_kwargs,
+                )
+            except Exception as error:
+                print(
+                    f"* [yellow]Processor could not be loaded and will not be saved "
+                    f"({format_exception(error)})[/]"
+                )
 
         # Fallback for tokenizers that don't declare a special pad token.
         if self.tokenizer.pad_token is None:
@@ -208,7 +219,7 @@ class Model:
                 self.model = get_model_class(settings.model).from_pretrained(
                     settings.model,
                     dtype=dtype,
-                    device_map=settings.device_map,
+                    device_map=self._device_map(),
                     max_memory=self.max_memory,
                     trust_remote_code=True
                     if settings.model in self.trusted_models
@@ -218,6 +229,8 @@ class Model:
                 )
 
                 self.dtype = self.model.dtype
+
+                self._pin_cpu_modules()
 
                 # If we reach this point and the model requires trust_remote_code,
                 # the user must have agreed when prompted to execute remote code,
@@ -275,6 +288,24 @@ class Model:
         for component, count in all_components.items():
             print(f"  * [bold]{component}[/]: [bold]{count}[/] modules total")
 
+    def _device_map(self) -> str | dict[str, int | str]:
+        if not self.settings.cpu_modules:
+            return self.settings.device_map
+        device = self.settings.device_map
+        if not isinstance(device, (str, int)) or device in ("auto", "balanced", "sequential"):
+            device = 0
+        device_map: dict[str, int | str] = {"": device}
+        for name in self.settings.cpu_modules:
+            device_map[name] = "cpu"
+        return device_map
+
+    def _pin_cpu_modules(self):
+        if not self.settings.cpu_modules:
+            return
+        assert self.model is not None
+        for line in pin_modules_to_cpu(self.model, self.settings.cpu_modules):
+            print(f"* Kept in CPU memory: [bold]{line}[/]")
+
     def apply_lora(self, lora_rank: int):
         # Guard against calling this method at the wrong time.
         assert isinstance(self.model, PreTrainedModel)
@@ -294,6 +325,8 @@ class Model:
         for layer_index in range(len(self.get_layers())):
             for modules in self.get_layer_modules(layer_index).values():
                 for module in modules:
+                    if is_fused_experts(module):
+                        continue  # Modified in place, not through LoRA.
                     full_name = module_id_to_full_name.get(id(module))
                     if full_name is not None:
                         target_modules_set.add(full_name)
@@ -421,6 +454,7 @@ class Model:
             # Zeroing A as well ensures that adapter weights of modules not modified
             # by the next trial don't depend on what previous trials did.
             self._zero_lora_weights()
+            self.fused_backup.restore()
             return True
 
         # Purge existing model object from memory to make space.
@@ -439,7 +473,7 @@ class Model:
         self.model = get_model_class(self.settings.model).from_pretrained(
             self.settings.model,
             dtype=self.dtype,
-            device_map=self.settings.device_map,
+            device_map=self._device_map(),
             max_memory=self.max_memory,
             trust_remote_code=True
             if self.settings.model in self.trusted_models
@@ -447,6 +481,11 @@ class Model:
             **self.revision_kwargs,
             **extra_kwargs,
         )
+
+        self._pin_cpu_modules()
+        # Fresh weights from disk: nothing to restore, but the backup files
+        # now correspond to new module objects.
+        self.fused_backup.forget_modules()
 
         check_model_resident(self.model)
 
@@ -506,6 +545,15 @@ class Model:
         with suppress(Exception):
             for expert in layer.mlp.experts:  # ty:ignore[not-iterable, unresolved-attribute]
                 try_add("mlp.down_proj", expert.down_proj)  # ty: ignore[unresolved-attribute]
+
+        # MoE experts fused into a single 3D parameter (e.g. Qwen4-MoE in
+        # Transformers 5). PEFT can't wrap them, so they are only included when
+        # explicitly enabled, and modified in place (see fused.py).
+        if self.settings.abliterate_fused_experts:
+            with suppress(Exception):
+                experts = layer.mlp.experts  # ty: ignore[unresolved-attribute]
+                if is_fused_experts(experts):
+                    modules.setdefault("mlp.down_proj", []).append(experts)
 
         # Shared experts of MoE models (e.g. DeepSeek V4 and GLM 5.3).
         with suppress(Exception):
