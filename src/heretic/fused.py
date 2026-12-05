@@ -13,6 +13,7 @@ against the process's committed memory) when the model is reset.
 
 from __future__ import annotations
 
+import contextlib
 import os
 from typing import Any
 
@@ -135,6 +136,99 @@ def ablate_fused_experts(
 
     if param.is_cuda:
         torch.cuda.synchronize(param.device)
+
+
+def _map_file(path: str, name: str, shape: tuple[int, ...], dtype: torch.dtype) -> Parameter:
+    numel = 1
+    for d in shape:
+        numel *= d
+    expected = numel * torch.empty((), dtype=dtype).element_size()
+    actual = os.path.getsize(path)
+    if actual != expected:
+        raise RuntimeError(
+            f"file_backed_params: {path} has {actual} bytes, but {name} "
+            f"{list(shape)} {dtype} needs {expected}"
+        )
+    # shared=True: a file-backed mapping, so its pages never count as committed
+    # memory (a private copy-on-write mapping would, on Windows).
+    mapped = torch.from_file(path, shared=True, size=numel, dtype=dtype).view(shape)
+    param = Parameter(mapped, requires_grad=False)
+    # Tell Transformers' init functions to leave it alone (they would overwrite the file).
+    param._is_hf_initialized = True  # ty: ignore[unresolved-attribute]
+    return param
+
+
+@contextlib.contextmanager
+def file_backed_loading(files: dict[str, str]):
+    """
+    While active, `from_pretrained` fills the given parameters, which must be missing
+    from the checkpoint, with CPU tensors memory-mapped from raw files, instead of
+    allocating and randomly initializing them.
+    """
+    if not files:
+        yield
+        return
+
+    from transformers import PreTrainedModel
+
+    original = PreTrainedModel._move_missing_keys_from_meta_to_device
+
+    def patched(self, missing_keys, *args, **kwargs):
+        missing = set(missing_keys)
+        for name, path in files.items():
+            if name not in missing:
+                raise RuntimeError(
+                    f"file_backed_params: {name} is not missing from the checkpoint; "
+                    "use a checkpoint without it, or it would be loaded twice"
+                )
+            owner_name, _, leaf = name.rpartition(".")
+            owner = self.get_submodule(owner_name) if owner_name else self
+            current = getattr(owner, leaf)
+            setattr(owner, leaf, _map_file(path, name, tuple(current.shape), current.dtype))
+        return original(self, missing - set(files), *args, **kwargs)
+
+    PreTrainedModel._move_missing_keys_from_meta_to_device = patched  # ty: ignore[invalid-assignment]
+    try:
+        yield
+    finally:
+        PreTrainedModel._move_missing_keys_from_meta_to_device = original  # ty: ignore[invalid-assignment]
+
+
+def _same_file(a: str | None, b: str) -> bool:
+    if not a:
+        return False
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def check_file_backed_params(model: Module, files: dict[str, str]) -> list[str]:
+    """
+    After loading (and after pin_modules_to_cpu), makes sure every file-backed parameter
+    is still the mapped CPU tensor, re-mapping it if something replaced it.
+    """
+    report = []
+    for name, path in files.items():
+        owner_name, _, leaf = name.rpartition(".")
+        owner = model.get_submodule(owner_name) if owner_name else model
+        current = getattr(owner, leaf)
+        shape, dtype = tuple(current.shape), current.dtype
+        backed = (
+            not current.is_meta
+            and current.device.type == "cpu"
+            and _same_file(getattr(current.untyped_storage(), "filename", None), path)
+        )
+        if backed:
+            how = "mapped"
+        else:
+            # Something replaced or copied it during loading: map it again, so that
+            # the copy (if any) is released and the pages are file-backed.
+            setattr(owner, leaf, _map_file(path, name, shape, dtype))
+            how = "re-mapped (it had been moved or copied while loading)"
+        size = os.path.getsize(path)
+        report.append(f"{name}: {list(shape)} {dtype}, {size / 2**30:.1f} GiB {how} from {path}")
+    return report
 
 
 def pin_modules_to_cpu(model: Module, names: list[str]) -> list[str]:

@@ -29,7 +29,13 @@ from transformers.generation import (
 )
 
 from .config import QuantizationMethod, Settings
-from .fused import FusedExpertsBackup, is_fused_experts, pin_modules_to_cpu
+from .fused import (
+    FusedExpertsBackup,
+    check_file_backed_params,
+    file_backed_loading,
+    is_fused_experts,
+    pin_modules_to_cpu,
+)
 from .system import empty_cache
 from .utils import Prompt, batchify, format_exception, print
 
@@ -216,17 +222,18 @@ class Model:
                 if quantization_config is not None:
                     extra_kwargs["quantization_config"] = quantization_config
 
-                self.model = get_model_class(settings.model).from_pretrained(
-                    settings.model,
-                    dtype=dtype,
-                    device_map=self._device_map(),
-                    max_memory=self.max_memory,
-                    trust_remote_code=True
-                    if settings.model in self.trusted_models
-                    else None,
-                    **self.revision_kwargs,
-                    **extra_kwargs,
-                )
+                with file_backed_loading(settings.file_backed_params):
+                    self.model = get_model_class(settings.model).from_pretrained(
+                        settings.model,
+                        dtype=dtype,
+                        device_map=self._device_map(),
+                        max_memory=self.max_memory,
+                        trust_remote_code=True
+                        if settings.model in self.trusted_models
+                        else None,
+                        **self.revision_kwargs,
+                        **extra_kwargs,
+                    )
 
                 self.dtype = self.model.dtype
 
@@ -296,15 +303,23 @@ class Model:
             device = 0
         device_map: dict[str, int | str] = {"": device}
         for name in self.settings.cpu_modules:
+            # Modules whose weights are file-backed already arrive on the CPU (see
+            # file_backed_loading) and must stay out of the device map: with a mixed
+            # map, Accelerate first moves "cpu" modules to the execution device and
+            # only then offloads them, which for a multi-GB table means a VRAM spike
+            # of its full size.
+            if any(p.startswith(name + ".") for p in self.settings.file_backed_params):
+                continue
             device_map[name] = "cpu"
         return device_map
 
     def _pin_cpu_modules(self):
-        if not self.settings.cpu_modules:
-            return
         assert self.model is not None
-        for line in pin_modules_to_cpu(self.model, self.settings.cpu_modules):
-            print(f"* Kept in CPU memory: [bold]{line}[/]")
+        if self.settings.cpu_modules:
+            for line in pin_modules_to_cpu(self.model, self.settings.cpu_modules):
+                print(f"* Kept in CPU memory: [bold]{line}[/]")
+        for line in check_file_backed_params(self.model, self.settings.file_backed_params):
+            print(f"* Memory-mapped: [bold]{line}[/]")
 
     def apply_lora(self, lora_rank: int):
         # Guard against calling this method at the wrong time.
@@ -470,17 +485,18 @@ class Model:
         if quantization_config is not None:
             extra_kwargs["quantization_config"] = quantization_config
 
-        self.model = get_model_class(self.settings.model).from_pretrained(
-            self.settings.model,
-            dtype=self.dtype,
-            device_map=self._device_map(),
-            max_memory=self.max_memory,
-            trust_remote_code=True
-            if self.settings.model in self.trusted_models
-            else None,
-            **self.revision_kwargs,
-            **extra_kwargs,
-        )
+        with file_backed_loading(self.settings.file_backed_params):
+            self.model = get_model_class(self.settings.model).from_pretrained(
+                self.settings.model,
+                dtype=self.dtype,
+                device_map=self._device_map(),
+                max_memory=self.max_memory,
+                trust_remote_code=True
+                if self.settings.model in self.trusted_models
+                else None,
+                **self.revision_kwargs,
+                **extra_kwargs,
+            )
 
         self._pin_cpu_modules()
         # Fresh weights from disk: nothing to restore, but the backup files

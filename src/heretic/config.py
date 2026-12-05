@@ -300,6 +300,22 @@ class Settings(BaseSettings):
         description="Directory for the disk backup of the original fused expert weights.",
     )
 
+    file_backed_params: dict[str, str] = Field(
+        default={},
+        description=(
+            "Parameters that are NOT loaded from the checkpoint but memory-mapped from a raw "
+            "file (no header, row-major, same dtype as the model), mapping parameter name to "
+            "file path. File-backed pages do not count as committed memory, unlike a tensor "
+            "loaded into RAM. Meant for the Qwen4 n-gram table, whose checkpoint shards "
+            "transformers would otherwise concatenate in RAM (needing twice its size). "
+            "The checkpoint given in `model` must not contain the parameter (e.g. a copy of the "
+            "checkpoint without the table shards, plus the shards concatenated into the raw "
+            "file). The parameter's module "
+            "should also be listed in cpu_modules. The file is mapped read/write-shared, "
+            "so it must be a dedicated copy; Heretic never writes to it."
+        ),
+    )
+
     offload_outputs_to_cpu: bool = Field(
         default=True,
         description=(
