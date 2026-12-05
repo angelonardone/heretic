@@ -670,7 +670,27 @@ class Settings(BaseSettings):
             for name, field in cls.model_fields.items()
             if field.exclude
         }
-        return InitOnlySettings.model_validate(values | excluded)
+        # Answers to the interactive prompts belong to the current invocation, not
+        # to the stored study: otherwise a resumed study silently drops them (they
+        # were usually unset when the study started) and a fully preconfigured,
+        # non-interactive run falls back to prompting.
+        answers = {
+            name: getattr(current, name)
+            for name in _INTERACTIVE_ANSWERS
+            if getattr(current, name) is not None
+        }
+        return InitOnlySettings.model_validate(values | excluded | answers)
+
+
+_INTERACTIVE_ANSWERS = (
+    "checkpoint_action",
+    "trial_index",
+    "n_additional_trials",
+    "model_action",
+    "export_strategy",
+    "upload_repo_private",
+    "upload_reproducibility_information",
+)
 
 
 class InitOnlySettings(Settings):

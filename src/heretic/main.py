@@ -172,7 +172,7 @@ def obtain_export_strategy(
 
     return ask_if_unset(
         settings.export_strategy,
-        questionary.select(
+        lambda: questionary.select(
             "How do you want to export the model?",
             choices=[
                 Choice(
@@ -393,7 +393,7 @@ def run():
 
         action = ask_if_unset(
             settings.checkpoint_action,
-            questionary.select(
+            lambda: questionary.select(
                 "How would you like to proceed?",
                 choices=choices,
                 style=Style([("highlighted", "reverse")]),
@@ -880,7 +880,7 @@ def run():
                     None
                     if settings.trial_index is None
                     else sorted_trials[settings.trial_index],
-                    questionary.select(
+                    lambda: questionary.select(
                         "Which trial do you want to use?",
                         choices=choices,
                         style=Style([("highlighted", "reverse")]),
@@ -895,7 +895,7 @@ def run():
                         try:
                             n_additional_trials = ask_if_unset(
                                 settings.n_additional_trials,
-                                questionary.text(
+                                lambda: questionary.text(
                                     "How many additional trials do you want to run?"
                                 ),
                             )
@@ -1013,7 +1013,7 @@ def run():
 
                 action = ask_if_unset(
                     settings.model_action,
-                    questionary.select(
+                    lambda: questionary.select(
                         f"What do you want to do with the {settings.modified_model_type} model?",
                         choices=[
                             Choice(
@@ -1057,7 +1057,7 @@ def run():
                         case "save":
                             save_directory = ask_if_unset(
                                 settings.save_directory,
-                                questionary.path(
+                                lambda: questionary.path(
                                     "Path to the folder:",
                                     only_directories=True,
                                 ),
@@ -1145,7 +1145,7 @@ def run():
 
                             repo_id = ask_if_unset(
                                 settings.upload_repo_id,
-                                questionary.text(
+                                lambda: questionary.text(
                                     "Name of repository:",
                                     default=f"{user['name']}/{Path(settings.model).name}-heretic",
                                 ),
@@ -1161,7 +1161,7 @@ def run():
                                     if settings.upload_repo_private
                                     else "Public"
                                 ),
-                                questionary.select(
+                                lambda: questionary.select(
                                     "Should the repository be public or private?",
                                     choices=[
                                         "Public",
@@ -1213,7 +1213,7 @@ def run():
 
                                 reproducibility_information = ask_if_unset(
                                     settings.upload_reproducibility_information,
-                                    questionary.select(
+                                    lambda: questionary.select(
                                         "Which reproducibility information do you want to add?",
                                         choices=[
                                             Choice(

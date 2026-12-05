@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 import huggingface_hub
 import tomli_w
@@ -124,12 +124,20 @@ def format_exception(error: Exception) -> str:
     return traceback.format_exc().strip()
 
 
-def ask_if_unset(value: T, question: Question, unsafe: bool = False) -> T:
+def ask_if_unset(
+    value: T,
+    question: Callable[[], Question],
+    unsafe: bool = False,
+) -> T:
+    # The question is built lazily: constructing a questionary prompt already
+    # requires a console on Windows, so building it eagerly made fully
+    # preconfigured, non-interactive runs (all answers set in the config) fail
+    # when stdout is not a console (e.g. redirected to a log file).
     if value is None:
         if unsafe:
-            return question.unsafe_ask()
+            return question().unsafe_ask()
         else:
-            return question.ask()
+            return question().ask()
     else:
         return value
 
